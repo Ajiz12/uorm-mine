@@ -57,8 +57,8 @@ TOKEN_REFRESH_MARGIN = 300             # refresh 5 menit sebelum expired
 # 1 boost per slot: pagi 08:00-10:59, siang 12:00-15:59.
 # Slot sengaja dilebar biar boost #2 nggak kepicu di slot pagi (numpuk),
 # tapi kepakai di periode berbeda dalam sehari.
-BOOST_SLOTS_WIB = [(8, 11), (12, 16)]  # pagi & siang WIB
-BOOST_MAX_PER_DAY = 2                  # server limit 2/hari — slot di atas = 2
+BOOST_SLOTS_WIB = [(8, 11), (12, 16), (17, 21)]  # pagi, siang, sore WIB
+BOOST_MAX_PER_DAY = 3                  # fallback kalau server tak kirim limit (server: 3/hari)
 BOOST_MIN_GAP = 2 * 3600               # jeda minimal antar boost (detik)
 
 TG_MAX_PER_DAY = 1                  # notif Telegram per hari (notif biasa)
@@ -987,16 +987,40 @@ def sync_missions(client: SupabaseClient, state: dict):
         if mtype == "daily" and mid == "daily_open":
             if complete_mission(client, mid):
                 baru.append((mid, m.get("reward_amount", 0)))
-        # mining sudah dijamin aktif oleh check_mining()
+        # daily_start: syarat server = sesi dimulai pada hari UTC berjalan
+        # (reset 07:00 WIB). Sesi yang masih berjalan dari hari UTC sebelumnya
+        # memang belum memenuhi syarat — claim paksa hanya menghasilkan 400.
         elif mid == "daily_start":
-            if state.get("mining", {}).get("active"):
+            started = state.get("mining", {}).get("started_at")
+            mulai_hari_ini = False
+            if started and state.get("mining", {}).get("active"):
+                try:
+                    dt = datetime.fromisoformat(str(started).replace("Z", "+00:00"))
+                    mulai_hari_ini = (
+                        dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                        == datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    )
+                except (ValueError, TypeError):
+                    mulai_hari_ini = False
+            if mulai_hari_ini:
                 if complete_mission(client, mid):
                     baru.append((mid, m.get("reward_amount", 0)))
-        # boost mining (butuh nonton iklan di app — server hanya catat)
+            else:
+                log.info("[misi] daily_start menunggu sesi baru hari UTC "
+                         "(sesi terakhir %s)", started)
+        # boost mining — JANGAN panggil boost_mining() langsung: jalur itu
+        # melewati guard slot & counter harian, jadi jatah boost kepakai dobel
+        # di slot yang sama (gejala: boost pagi 2x, slot siang/sore kosong).
+        # Semua boost WAJIB lewat auto_boost() biar tercatat rapi.
         elif mid == "daily_boost":
-            if boost_mining(client, state):
+            auto_boost(client, state)
+            if (_boost_aktif(state)
+                    or state["mining"].get("boost_claimed_today", 0) > 0):
                 if complete_mission(client, mid):
                     baru.append((mid, m.get("reward_amount", 0)))
+            else:
+                log.info("[misi] daily_boost menunggu slot boost (%s)",
+                         _boost_slot_berikutnya())
         else:
             log.info("[misi] manual (butuh aksi user): %s (%s)", mid, mtype)
 
@@ -1077,26 +1101,32 @@ def complete_mission(client: SupabaseClient, mission_id: str, payload: dict = No
     """
     Klaim reward misi.
     RPC asli: claim_mission(p_mission_id text) -> {ok, amount, mission_id, total_coins}
+
+    Server membalas 400 dengan pesan gating ("not complete" / "already claimed").
+    WAJIB pakai rpc_full(): rpc() membuang body error dan mengembalikan None,
+    sehingga gating server tak bisa dibedakan dari kegagalan nyata — dulu itu
+    memicu fallback ke nama RPC yang tidak ada (3x 404 tiap siklus).
     """
-    res = client.rpc("claim_mission", {"p_mission_id": mission_id})
-    if isinstance(res, dict) and res.get("ok"):
+    status, res = client.rpc_full("claim_mission", {"p_mission_id": mission_id})
+    body = res if isinstance(res, dict) else {}
+
+    if status == 200 and (body.get("ok") or body.get("amount") is not None):
         log.info("[misi] claim_mission %s -> +%s koin (total %s)",
-                 mission_id, res.get("amount"), res.get("total_coins"))
+                 mission_id, body.get("amount"), body.get("total_coins"))
         return True
-    if isinstance(res, dict) and "message" in res:
-        msg = res.get("message", "")
-        if "already claimed" in msg or "not complete" in msg:
-            log.info("[misi] %s -> %s", mission_id, msg)
-            return True
 
-    # fallback nama lain (untuk robustness kalau server berubah)
-    for fn in ("complete_mission", "submit_mission", "verify_mission"):
-        res2 = client.rpc(fn, {"p_mission_id": mission_id})
-        if isinstance(res2, dict) and res2.get("ok"):
-            log.info("[misi] %s via %s -> %s", mission_id, fn, str(res2)[:150])
-            return True
+    msg = str(body.get("message") or body.get("details") or body.get("hint") or "")
+    low = msg.lower()
+    if "already claimed" in low:
+        log.info("[misi] %s sudah diklaim", mission_id)
+        return True
+    if "not complete" in low:
+        # Gating server, BUKAN error: misi belum memenuhi syarat di sisi server.
+        # Jangan retry nama RPC lain, jangan dihitung gagal.
+        log.info("[misi] %s belum complete di server — tunggu", mission_id)
+        return False
 
-    log.info("[misi] gagal claim %s: %s", mission_id, str(res)[:150])
+    log.warning("[misi] claim %s gagal (%s): %s", mission_id, status, str(body)[:150])
     return False
 
 
@@ -1452,10 +1482,10 @@ def send_status_report(client: SupabaseClient, state: dict, force: bool = False)
 def auto_boost(client: SupabaseClient, state: dict):
     """
     Cek tiap loop: boost hanya diaktifkan kalau
-      1. mining aktif,
-      2. sekarang jatuh di slot WIB (08-09 / 13-14),
-      3. boost belum aktif,
-      4. slot harian server masih ada (max 2/hari).
+     1. mining aktif,
+     2. sekarang jatuh di slot WIB (pagi 08-11 / siang 12-16 / sore 17-21),
+     3. boost belum aktif,
+     4. slot harian server masih ada (limit diambil dari get_boost_status).
     Di luar slot → tidak pernah klaim, tunggu jam berikutnya.
     """
     if not state.get("mining", {}).get("active"):
@@ -1486,8 +1516,17 @@ def auto_boost(client: SupabaseClient, state: dict):
     if slot_idx < 0:
         return
 
-    # guard lokal: kalau state bilang sudah 2x hari ini, jangan panggil RPC
-    if state["mining"].get("boost_claimed_today", 0) >= BOOST_MAX_PER_DAY:
+    # ── sumber kebenaran = server, bukan counter lokal ──
+    # Counter lokal sering melenceng (mis. misi daily_boost ikut pakai jatah
+    # tanpa update counter), jadi server yang menentukan sisa kuota.
+    st = client.rpc("get_boost_status")
+    if not isinstance(st, dict):
+        log.info("[boost] get_boost_status gagal — skip putaran ini")
+        return
+    used, limit = st.get("used", 0), st.get("limit", BOOST_MAX_PER_DAY)
+    if used >= limit:
+        log.info("[boost] limit harian habis (%s/%s) — slot berikutnya %s",
+                 used, limit, _boost_slot_berikutnya())
         return
 
     # guard per-slot: 1 slot = 1 boost, biar nggak numpuk di slot pagi
@@ -1495,15 +1534,6 @@ def auto_boost(client: SupabaseClient, state: dict):
     if slot_used.get(str(slot_idx)):
         log.info("[boost] slot %s sudah dipakai hari ini — tunggu slot berikutnya (%s)",
                  f"{now_wib().strftime('%H:%M')} WIB", _boost_slot_berikutnya())
-        return
-
-    st = client.rpc("get_boost_status")
-    if not isinstance(st, dict):
-        return
-    used, limit = st.get("used", 0), st.get("limit", BOOST_MAX_PER_DAY)
-    if used >= limit:
-        log.info("[boost] limit harian habis (%s/%s) — slot berikutnya %s",
-                 used, limit, _boost_slot_berikutnya())
         return
 
     log.info("[boost] slot %s aktif, slot harian %d/%d — aktifkan",
