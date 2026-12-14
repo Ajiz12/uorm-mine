@@ -911,7 +911,7 @@ def boost_mining(client: SupabaseClient, state: dict, session_id: str = None,
     # cek limit boost harian dulu
     st = client.rpc("get_boost_status")
     if isinstance(st, dict):
-        used, limit = st.get("used", 0), st.get("limit", 2)
+        used, limit = st.get("used", 0), st.get("limit", BOOST_MAX_PER_DAY)
         if used >= limit:
             log.info("[boost] limit harian habis (%s/%s)", used, limit)
             return False
@@ -1524,6 +1524,9 @@ def auto_boost(client: SupabaseClient, state: dict):
         log.info("[boost] get_boost_status gagal — skip putaran ini")
         return
     used, limit = st.get("used", 0), st.get("limit", BOOST_MAX_PER_DAY)
+    # Aturan user: boost MAKSIMAL 3x sehari (1 per slot). Kalau server suatu
+    # saat menaikkan limit, cap lokal ini yang menahan — jangan ikut naik.
+    limit = min(int(limit), BOOST_MAX_PER_DAY)
     if used >= limit:
         log.info("[boost] limit harian habis (%s/%s) — slot berikutnya %s",
                  used, limit, _boost_slot_berikutnya())
